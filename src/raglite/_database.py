@@ -16,7 +16,6 @@ from packaging import version
 from pydantic import ConfigDict, PrivateAttr
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Engine, make_url
-from sqlalchemy.exc import ProgrammingError
 from sqlmodel import (
     JSON,
     Column,
@@ -562,7 +561,7 @@ def create_database_engine(config: RAGLiteConfig | None = None) -> Engine:  # no
     ChunkEmbedding.set_embedding_dim(embedding_dim)
     SQLModel.metadata.create_all(engine)
     # Create backend-specific indexes.
-    oversample = round(4 * config.chunk_max_size / RAGLiteConfig.chunk_max_size)
+    oversample = max(1, round(4 * config.chunk_max_size / RAGLiteConfig.chunk_max_size))
     ef_search = (10 * 4) * oversample  # This is (# reranked results) * oversampling factor.
     if db_backend == "postgresql":
         with Session(engine) as session:
@@ -610,12 +609,20 @@ def create_database_engine(config: RAGLiteConfig | None = None) -> Engine:  # no
             # not automatically update the FTS index when the table is modified, so we take the
             # opportunity to update it here on engine creation.
             num_chunks = session.execute(text("SELECT COUNT(*) FROM chunk")).scalar_one()
-            try:
-                num_indexed_chunks = session.execute(
-                    text("SELECT COUNT(*) FROM fts_main_chunk.docs")
-                ).scalar_one()
-            except ProgrammingError:
-                num_indexed_chunks = 0
+            # Check that the FTS index exists before counting its rows: since DuckDB 2.0, a failed
+            # statement aborts the whole transaction, so catching the error is not enough.
+            fts_index_exists = session.execute(
+                text("""
+                SELECT COUNT(*) > 0
+                FROM duckdb_tables()
+                WHERE schema_name = 'fts_main_chunk' AND table_name = 'docs'
+                """)
+            ).scalar_one()
+            num_indexed_chunks = (
+                session.execute(text("SELECT COUNT(*) FROM fts_main_chunk.docs")).scalar_one()
+                if fts_index_exists
+                else 0
+            )
             if num_indexed_chunks == 0 or num_indexed_chunks != num_chunks:
                 session.execute(
                     text("PRAGMA create_fts_index('chunk', 'id', 'body', overwrite = 1);")
